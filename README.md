@@ -8,7 +8,10 @@
 
 - **双引擎统一抽象**：
   - `msgraph`：走 Microsoft Graph OAuth2（支持 Device Code Flow 与 PKCE Flow），自动刷新 `refresh_token`，用于不支持传统密码登录的 `@outlook.com` / `@hotmail.com` / M365 邮箱。
-  - `imap`：走标准 IMAP SSL，内置 `163`、`126`、`gmail`、`qq`、`buaa`、`custom` 预设；针对网易 163/126 自动发送 RFC 2971 `ID` 命令，支持 IMAP Modified UTF-7 中文文件夹名与 `GB18030`/`UTF-8` 邮件头和正文解码。
+  - `imap`：走标准 IMAP SSL，内置 `163`、`126`、`gmail`、`qq`、`buaa`、`custom` 预设；针对 Coremail / 网易 163 / 126 / 北航自动发送 RFC 2971 `ID` 握手，支持 IMAP Modified UTF-7 中文文件夹名与 `GB18030`/`UTF-8` 邮件头和正文解码。
+- **友好登录引导与先验后存**：
+  - `mail-cli auth login <account>` 支持 `--open-web` 一键在默认浏览器打开对应邮箱的授权码/客户端专用密码设置页（交互模式下也会展示 2 步获取路径并询问是否直接打开网页）。
+  - IMAP 登录**先连真实服务器校验通过，再写入本地凭证文件**；验证失败不会残留错误凭据，并输出分类中文排错提示（区分网页密码误填、IMAP 未开启、网易安全拦截、非 ASCII 字符等）。
 - **只读设计**：仅实现文件夹、列表、搜索、阅读与附件读取/下载，不提供发信、删信或改写远端状态操作；IMAP 读取全程使用 `SELECT ... READONLY` 与 `BODY.PEEK[]`，不改变未读标记。
 - **零运行时外部依赖**：仅依赖 Python 3.11+ 标准库，安装快、易审计、易维护。
 - **凭证隔离与权限检查**：所有账号元信息与凭证仅存放在 `~/.config/mail-cli/`（目录 `0700`、凭证文件 `0600`，可用 `MAIL_CLI_CONFIG_DIR` 覆盖），可通过 `mail-cli doctor` 检查权限与连通性。
@@ -23,49 +26,50 @@ cd mail-cli
 uv sync
 ```
 
-直接运行：
+全局安装为命令行工具（推荐）：
 
 ```bash
-.venv/bin/mail-cli --help
-```
-
-如需全局安装为命令行工具：
-
-```bash
-uv tool install .
+uv tool install --editable .
 mail-cli --help
 ```
 
 ## 账号接入
 
-### 1. 网易 163 / 126 邮箱（IMAP + 授权码）
+### 1. 北航邮箱（Coremail IMAP + 客户端专用密码）
 
-先在邮箱网页端「设置 -> POP3/SMTP/IMAP」开启 IMAP 服务并生成授权码，然后添加并校验登录：
+北航邮箱启用两步验证后，原网页密码在第三方客户端中会失效，需使用客户端专用密码：
 
-```bash
-mail-cli account add 163 --provider imap --preset 163 --email you@163.com --default
-mail-cli auth login 163
-```
+1. 登录网页版 `https://mail.buaa.edu.cn/`，点左下角 **设置（齿轮）→ 安全设置 → 客户端专用密码**；
+2. 点击 **生成专用密码**，输入备注名（如 `mail-cli`），复制生成的 16 位专用密码（仅显示一次）。
 
-`auth login` 会通过终端隐藏输入提示录入授权码，以 `0600` 权限写入 `~/.config/mail-cli/credentials/163.json`，随后发起只读 IMAP 连通性检查。
-
-### 2. Gmail（IMAP + 应用专用密码）
-
-开启 Google 账号两步验证并生成 16 位应用专用密码（App Password）后：
-
-```bash
-mail-cli account add gmail --provider imap --preset gmail --email you@gmail.com
-mail-cli auth login gmail
-```
-
-### 3. 北航邮箱 / 其他自建 IMAP 邮箱
+添加到 `mail-cli` 并登录（加 `--open-web` 可直接打开网页）：
 
 ```bash
 mail-cli account add buaa --provider imap --preset buaa --email you@buaa.edu.cn
-mail-cli auth login buaa
+mail-cli auth login buaa --open-web
 ```
 
-如果学校或机构 IMAP 地址不同，可用 `--imap-host` 和 `--imap-port` 覆盖：
+### 2. 网易 163 / 126 邮箱（IMAP + 16 位授权密码）
+
+1. 登录网页版 `https://mail.163.com/`，点顶部 **设置 → POP3/SMTP/IMAP**，开启 **IMAP/SMTP 服务**；
+2. 点击 **新增授权密码** 完成短信验证，复制生成的 16 位授权密码（非网页登录密码）。
+
+```bash
+mail-cli account add 163 --provider imap --preset 163 --email you@163.com --default
+mail-cli auth login 163 --open-web
+```
+
+### 3. Gmail（IMAP + 16 位应用专用密码）
+
+1. 在常用浏览器打开 `https://myaccount.google.com/apppasswords`（需先开启 Google 两步验证）；
+2. 输入应用名（如 `mail-cli`）生成 16 位应用专用密码，粘贴时带空格会自动忽略。
+
+```bash
+mail-cli account add gmail --provider imap --preset gmail --email you@gmail.com
+mail-cli auth login gmail --open-web
+```
+
+### 4. 其他自建 IMAP 邮箱
 
 ```bash
 mail-cli account add work --provider imap --preset custom \
@@ -73,11 +77,11 @@ mail-cli account add work --provider imap --preset custom \
 mail-cli auth login work
 ```
 
-### 4. Outlook.com / Hotmail / Microsoft 365（Microsoft Graph OAuth2）
+### 5. Outlook.com / Hotmail / Microsoft 365（Microsoft Graph OAuth2）
 
 由于微软已对个人与组织邮箱停用传统密码 IMAP，需要使用 Microsoft Graph OAuth2：
 
-1. 打开 [Microsoft Entra admin center](https://entra.microsoft.com/)（免费个人微软账号即可使用），进入 **App registrations -> New registration**：
+1. 打开 [Microsoft Entra admin center](https://entra.microsoft.com/) 或 Azure Portal（学生可用高校邮箱免费开通 Azure for Students），进入 **App registrations -> New registration**：
    - 名称填 `mail-cli`；
    - Supported account types 选择 **Accounts in any organizational directory and personal Microsoft accounts**（支持 `common`）；
    - 注册完成后记录 **Application (client) ID**。
@@ -85,7 +89,7 @@ mail-cli auth login work
    - 开启 **Allow public client flows**（用于 Device Code Flow，无需 client secret）；
    - 如需使用 `--flow pkce`，额外添加 Mobile and desktop applications 平台重定向 URI `http://127.0.0.1`。
 3. 在 **API permissions** 添加 Microsoft Graph Delegated 权限：`Mail.Read`、`User.Read`、`offline_access`。
-4. 在本地添加账号并执行 Device Code 登录：
+4. 在本地添加账号并执行 Device Code 登录（加 `--open-web` 自动打开微软设备登录页）：
 
 ```bash
 mail-cli account add outlook \
@@ -93,10 +97,8 @@ mail-cli account add outlook \
   --email you@outlook.com \
   --client-id 00000000-0000-0000-0000-000000000000
 
-mail-cli auth login outlook
+mail-cli auth login outlook --open-web
 ```
-
-终端会打印验证码和登录链接，在浏览器完成授权后，access token 与 refresh token 会自动保存到 `~/.config/mail-cli/credentials/outlook.json`（`0600`）。后续请求在 token 临近过期时会自动静默刷新。
 
 ## 命令速查
 
@@ -107,9 +109,11 @@ mail-cli auth login outlook
 mail-cli doctor
 mail-cli doctor --json
 
-# 账号管理
+# 账号管理与认证
 mail-cli account list
 mail-cli account remove <name>
+mail-cli auth login <name> --open-web
+mail-cli auth login <name> --check-only
 
 # 查看文件夹
 mail-cli folders --account 163
@@ -127,40 +131,6 @@ mail-cli read "INBOX:1042" --account 163 --body-format markdown
 # 查看或下载附件
 mail-cli attachments "INBOX:1042" --account 163
 mail-cli attachments "INBOX:1042" --account 163 --save-dir ./downloads
-```
-
-## JSON 输出示例
-
-`mail-cli list --account 163 --limit 1 --json`：
-
-```json
-{
-  "account": "163",
-  "folder": "INBOX",
-  "count": 1,
-  "messages": [
-    {
-      "id": "INBOX:1042",
-      "account": "163",
-      "folder": "INBOX",
-      "subject": "项目周报同步",
-      "sender": {
-        "name": "Alice",
-        "address": "alice@example.com"
-      },
-      "to": [
-        {
-          "name": "",
-          "address": "bob@example.com"
-        }
-      ],
-      "date": "2026-12-26T06:30:00+00:00",
-      "is_read": false,
-      "has_attachments": true,
-      "snippet": "附件是本周实验记录与下周排期..."
-    }
-  ]
-}
 ```
 
 ## 开发与测试

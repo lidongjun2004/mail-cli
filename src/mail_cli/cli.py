@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import inspect
 import json
 import os
+import re
 import sys
 import time
+import webbrowser
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,12 +25,18 @@ from mail_cli.formatting import (
     render_table,
 )
 from mail_cli.models import AccountConfig
-from mail_cli.presets import IMAP_PRESETS, get_imap_preset
+from mail_cli.presets import IMAP_PRESETS, get_imap_preset, get_preset_for_account
 from mail_cli.providers import create_provider
 from mail_cli.providers.base import MailProvider
+from mail_cli.providers.imap_provider import sanitize_imap_secret
 from mail_cli.providers.msgraph_provider import DEFAULT_SCOPES, MsGraphProvider
 
 ProviderFactory = Callable[[AccountConfig, ConfigStore], MailProvider]
+BrowserOpener = Callable[[str], bool]
+InputFn = Callable[[str], str]
+PasswordPromptFn = Callable[[str], str]
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 
 def _emit_json(data: Any, *, stream: Any = None) -> None:
@@ -127,7 +136,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--imap-send-id",
         action="store_true",
         default=False,
-        help="Force RFC 2971 IMAP ID command after login (auto-enabled for 163/126).",
+        help="Force RFC 2971 IMAP ID command (auto-enabled for 163/126/buaa).",
     )
     p_acc_add.add_argument(
         "--client-id",
@@ -182,6 +191,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="OAuth2 flow for msgraph accounts (default: device-code).",
     )
     p_auth_login.add_argument(
+        "--open-web",
+        action="store_true",
+        default=False,
+        help="Open the mailbox IMAP/app-password settings page (or OAuth2 login URL) in your browser.",
+    )
+    p_auth_login.add_argument(
+        "--check-only",
+        action="store_true",
+        default=False,
+        help="Verify already-saved IMAP credentials without prompting for a new password.",
+    )
+    p_auth_login.add_argument(
         "--password-stdin",
         action="store_true",
         default=False,
@@ -196,7 +217,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--update-password",
         action="store_true",
         default=False,
-        help="Prompt for a new IMAP authorization code even if one is already saved.",
+        help="Prompt for a new IMAP authorization code (default behavior in interactive terminal).",
     )
 
     # folders
@@ -310,7 +331,12 @@ def _handle_account_add(args: argparse.Namespace, store: ConfigStore, as_json: b
         secret = os.environ.get(args.password_env, "")
         if not secret:
             raise ConfigError(f"Environment variable {args.password_env!r} is empty or unset.")
-        store.save_credentials(saved.name, {"username": saved.email, "password": secret})
+        preset_meta = get_preset_for_account(saved.preset, saved.imap_host)
+        cleaned = sanitize_imap_secret(
+            secret,
+            strip_internal_spaces=bool(preset_meta and preset_meta.strip_internal_spaces),
+        )
+        store.save_credentials(saved.name, {"username": saved.email, "password": cleaned})
         saved_password = True
 
     result = {
@@ -376,21 +402,55 @@ def _handle_account_remove(args: argparse.Namespace, store: ConfigStore, as_json
     return 0
 
 
+def _verify_imap_connection(
+    provider: MailProvider,
+    username: str,
+    password: str,
+) -> dict[str, Any]:
+    """Verify IMAP credentials in memory before persisting to disk."""
+    sig = inspect.signature(provider.check_connection)
+    if "credentials_override" in sig.parameters:
+        return provider.check_connection(credentials_override=(username, password))  # type: ignore[call-arg]
+    return provider.check_connection()
+
+
+def _open_url_safely(url: str, browser_opener: BrowserOpener) -> bool:
+    try:
+        return bool(browser_opener(url))
+    except Exception:
+        return False
+
+
 def _handle_auth_login(
     args: argparse.Namespace,
     store: ConfigStore,
     provider_factory: ProviderFactory,
     as_json: bool,
+    *,
+    browser_opener: BrowserOpener = webbrowser.open,
+    input_fn: InputFn = input,
+    password_prompt_fn: PasswordPromptFn = getpass.getpass,
+    is_tty: bool | None = None,
 ) -> int:
     account = store.get_account(args.account)
     provider = provider_factory(account, store)
+    tty_mode = sys.stdin.isatty() if is_tty is None else is_tty
 
     if account.provider == "msgraph":
         if not isinstance(provider, MsGraphProvider):
             raise ConfigError("Unexpected provider instance for msgraph account.")
 
+        opened_once = [False]
+
         def _prompt(message: str) -> None:
             print(message, file=sys.stderr, flush=True)
+            if args.open_web and not opened_once[0]:
+                match = _URL_RE.search(message)
+                if match:
+                    opened_once[0] = True
+                    url = match.group(0).rstrip(".,)")
+                    if _open_url_safely(url, browser_opener):
+                        print(f"已在浏览器打开授权页: {url}", file=sys.stderr, flush=True)
 
         if args.flow == "pkce":
             info = provider.login_pkce(on_prompt=_prompt)
@@ -398,7 +458,13 @@ def _handle_auth_login(
             info = provider.login_device_code(on_prompt=_prompt)
 
         check = provider.check_connection()
-        payload = {"status": "authenticated", "account": account.name, "provider": "msgraph", "auth": info, "connection": check}
+        payload = {
+            "status": "authenticated",
+            "account": account.name,
+            "provider": "msgraph",
+            "auth": info,
+            "connection": check,
+        }
         if as_json:
             _emit_json(payload)
         else:
@@ -406,32 +472,100 @@ def _handle_auth_login(
             print(f"Token saved to {store.credential_path(account.name)} (0600).")
         return 0
 
-    # IMAP login: store password if needed, then verify live connection
-    existing = store.load_credentials(account.name)
-    password: str | None = None
+    # IMAP login flow
+    preset = get_preset_for_account(account.preset, account.imap_host)
+    strip_spaces = bool(preset and preset.strip_internal_spaces)
+    web_url = preset.web_url if preset else ""
+    secret_label = preset.secret_label if preset else "IMAP 客户端授权码 / 专用密码"
+
+    if args.check_only:
+        check = provider.check_connection()
+        payload = {
+            "status": "authenticated",
+            "account": account.name,
+            "provider": "imap",
+            "connection": check,
+        }
+        if as_json:
+            _emit_json(payload)
+        else:
+            print(f"Verified saved IMAP credentials for '{account.name}' ({account.imap_host}:{account.imap_port}).")
+        return 0
+
+    if args.open_web and web_url:
+        opened = _open_url_safely(web_url, browser_opener)
+        if not as_json:
+            if opened:
+                print(f"已在默认浏览器打开设置页: {web_url}", file=sys.stderr)
+            else:
+                print(f"请手动在浏览器打开设置页: {web_url}", file=sys.stderr)
+
+    raw_password: str | None = None
     if args.password_env:
-        password = os.environ.get(args.password_env, "")
-        if not password:
+        raw_password = os.environ.get(args.password_env, "")
+        if not raw_password:
             raise AuthError(f"Environment variable {args.password_env!r} is empty or unset.")
     elif args.password_stdin:
-        password = sys.stdin.read().strip()
-        if not password:
+        raw_password = sys.stdin.read()
+        if not raw_password.strip():
             raise AuthError("No password received on stdin.")
-    elif args.update_password or not (existing and existing.get("password")):
-        if not sys.stdin.isatty():
+    else:
+        if not tty_mode:
+            existing = store.load_credentials(account.name)
+            if existing and existing.get("password") and not args.update_password:
+                check = provider.check_connection()
+                payload = {
+                    "status": "authenticated",
+                    "account": account.name,
+                    "provider": "imap",
+                    "connection": check,
+                }
+                if as_json:
+                    _emit_json(payload)
+                else:
+                    print(f"Verified IMAP login for '{account.name}' ({account.imap_host}:{account.imap_port}).")
+                return 0
             raise AuthError(
                 "No IMAP authorization code saved and stdin is non-interactive. "
                 "Use --password-env VAR or --password-stdin."
             )
-        password = getpass.getpass(f"IMAP authorization code / app password for {account.email}: ").strip()
-        if not password:
-            raise AuthError("Empty password provided.")
 
-    if password is not None:
-        store.save_credentials(account.name, {"username": account.email, "password": password})
+        if not as_json:
+            print(
+                f"正在配置 IMAP 账号 '{account.name}' ({account.email} -> {account.imap_host}:{account.imap_port})",
+                file=sys.stderr,
+            )
+            print(f"需要填写: {secret_label}", file=sys.stderr)
+            if preset and preset.auth_steps:
+                for step in preset.auth_steps:
+                    print(f"  {step}", file=sys.stderr)
+            if web_url and not args.open_web:
+                try:
+                    answer = input_fn(f"是否现在用浏览器打开 {web_url} 获取授权码？[y/N]: ").strip().lower()
+                except EOFError:
+                    answer = ""
+                if answer in {"y", "yes"}:
+                    if _open_url_safely(web_url, browser_opener):
+                        print(f"已打开浏览器: {web_url}", file=sys.stderr)
+                    else:
+                        print(f"无法自动唤起浏览器，请手动访问: {web_url}", file=sys.stderr)
 
-    check = provider.check_connection()
-    payload = {"status": "authenticated", "account": account.name, "provider": "imap", "connection": check}
+        raw_password = password_prompt_fn(f"请输入 {secret_label} ({account.email}): ")
+
+    password = sanitize_imap_secret(raw_password, strip_internal_spaces=strip_spaces)
+    if not password:
+        raise AuthError("输入的授权码 / 密码为空，已取消保存。")
+
+    # IMPORTANT: Verify credentials BEFORE writing them to disk so failed attempts never pollute credentials/<name>.json.
+    check = _verify_imap_connection(provider, account.email, password)
+    store.save_credentials(account.name, {"username": account.email, "password": password})
+
+    payload = {
+        "status": "authenticated",
+        "account": account.name,
+        "provider": "imap",
+        "connection": check,
+    }
     if as_json:
         _emit_json(payload)
     else:
@@ -745,6 +879,10 @@ def main(
     argv: list[str] | None = None,
     *,
     provider_factory: ProviderFactory = create_provider,
+    browser_opener: BrowserOpener = webbrowser.open,
+    input_fn: InputFn = input,
+    password_prompt_fn: PasswordPromptFn = getpass.getpass,
+    is_tty: bool | None = None,
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -762,7 +900,16 @@ def main(
             if args.account_cmd == "remove":
                 return _handle_account_remove(args, store, as_json)
         if args.command == "auth" and args.auth_cmd == "login":
-            return _handle_auth_login(args, store, provider_factory, as_json)
+            return _handle_auth_login(
+                args,
+                store,
+                provider_factory,
+                as_json,
+                browser_opener=browser_opener,
+                input_fn=input_fn,
+                password_prompt_fn=password_prompt_fn,
+                is_tty=is_tty,
+            )
         if args.command == "folders":
             return _handle_folders(args, store, provider_factory, as_json)
         if args.command == "list":

@@ -28,9 +28,10 @@ from mail_cli.models import (
     MessageDetail,
     MessageSummary,
 )
+from mail_cli.presets import get_preset_for_account
 from mail_cli.providers.base import MailProvider
 
-# Register RFC 2971 IMAP ID command so imaplib allows sending it (required by NetEase 163/126).
+# Register RFC 2971 IMAP ID command so imaplib allows sending it (Coremail / NetEase 163 & 126 / BUAA).
 if "ID" not in imaplib.Commands:
     imaplib.Commands["ID"] = ("NONAUTH", "AUTH", "SELECTED")
 
@@ -40,6 +41,31 @@ _LIST_LINE_RE = re.compile(
 _UID_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
 _FLAGS_RE = re.compile(rb"FLAGS\s+\(([^)]*)\)", re.IGNORECASE)
 _STATUS_RE = re.compile(rb"MESSAGES\s+(\d+)|UNSEEN\s+(\d+)", re.IGNORECASE)
+_INVISIBLE_CHARS_RE = re.compile(r"[\r\n\u200b\u200c\u200d\ufeff]")
+
+
+def sanitize_imap_secret(raw: str, *, strip_internal_spaces: bool = False) -> str:
+    """Clean pasted IMAP authorization code / password without corrupting valid punctuation."""
+    cleaned = _INVISIBLE_CHARS_RE.sub("", raw).strip()
+    if strip_internal_spaces:
+        cleaned = cleaned.replace(" ", "")
+    return cleaned
+
+
+def _decode_imap_error(exc: Exception) -> str:
+    """Turn imaplib.IMAP4.error(b'...') into clean readable text without b'...' wrapper."""
+    if exc.args:
+        first = exc.args[0]
+        if isinstance(first, bytes):
+            return first.decode("utf-8", errors="replace").strip()
+        if isinstance(first, str):
+            text = first.strip()
+            if (text.startswith("b'") and text.endswith("'")) or (
+                text.startswith('b"') and text.endswith('"')
+            ):
+                return text[2:-1]
+            return text
+    return str(exc).strip()
 
 
 def _quote_imap_mailbox(name: str) -> str:
@@ -138,8 +164,15 @@ class ImapProvider(MailProvider):
         password = str(creds["password"])
         return username, password
 
+    def _should_send_id(self) -> bool:
+        return bool(
+            self.account.imap_send_id
+            or self.account.preset in {"163", "126", "buaa"}
+            or (self.account.imap_host or "").lower() in {"imap.163.com", "imap.126.com", "mail.buaa.edu.cn"}
+        )
+
     def _send_imap_id(self, client: Any) -> None:
-        """Send RFC 2971 IMAP ID required by NetEase 163/126."""
+        """Send RFC 2971 IMAP ID required by NetEase 163/126 and supported by Coremail."""
         id_payload = f'("name" "mail-cli" "version" "{__version__}" "vendor" "mail-cli")'
         if hasattr(client, "_simple_command"):
             try:
@@ -148,11 +181,48 @@ class ImapProvider(MailProvider):
                 # Non-fatal if server ignores ID
                 pass
 
+    def _format_auth_error(self, raw_msg: str) -> str:
+        """Build actionable Chinese diagnosis for IMAP authentication/access errors."""
+        lower = raw_msg.lower()
+        preset = get_preset_for_account(self.account.preset, self.account.imap_host)
+        secret_label = preset.secret_label if preset else "IMAP 客户端授权码 / 专用密码"
+
+        lines = [f"IMAP 认证失败（服务器返回: {raw_msg}）。"]
+
+        if "unsafe" in lower or "kefu@188.com" in lower:
+            lines.append("诊断：触发网易安全策略拦截（RFC 2971 IMAP ID 未通过或账号存在异地/风控限制）。")
+            lines.append(
+                f"建议：确认账号已在网页端开启 IMAP 服务且无异常锁定，并使用 `mail-cli auth login {self.account.name} --open-web` 复查设置。"
+            )
+        elif any(k in lower for k in ("disabled", "not enabled", "closed", "未开启", "not open")):
+            lines.append("诊断：邮箱网页端尚未开启 IMAP 服务开关。")
+            if preset and preset.auth_steps:
+                lines.append("操作步骤：")
+                lines.extend(f"  {s}" for s in preset.auth_steps)
+            if preset and preset.web_url:
+                lines.append(f"快捷打开设置页：mail-cli auth login {self.account.name} --open-web")
+        else:
+            lines.append("常见原因排查：")
+            lines.append(f"  1. 填成了网页登录密码，而非「{secret_label}」（启用两步验证/安全策略后网页密码无法登录 IMAP）；")
+            lines.append("  2. 邮箱网页端尚未开启 IMAP 服务开关（或手机号/安全审核尚未完成）；")
+            lines.append("  3. 复制授权码时漏字、多了多余字符，或旧授权码已被重置。")
+            if preset and preset.auth_steps:
+                lines.append("获取专用密码/授权码步骤：")
+                lines.extend(f"  {s}" for s in preset.auth_steps)
+            if preset and preset.web_url:
+                lines.append(f"快捷命令：mail-cli auth login {self.account.name} --open-web")
+
+        return "\n".join(lines)
+
     @contextmanager
-    def _connect(self) -> Iterator[Any]:
+    def _connect(
+        self,
+        *,
+        credentials_override: tuple[str, str] | None = None,
+    ) -> Iterator[Any]:
         if not self.account.imap_host:
             raise ProviderError(f"IMAP host is not configured for account {self.account.name!r}.")
-        username, password = self._get_credentials()
+        username, password = credentials_override if credentials_override is not None else self._get_credentials()
         try:
             client = self._imap_factory(
                 self.account.imap_host,
@@ -166,18 +236,30 @@ class ImapProvider(MailProvider):
             ) from exc
 
         try:
-            typ, _ = client.login(username, password)
+            send_id = self._should_send_id()
+            if send_id:
+                self._send_imap_id(client)
+            try:
+                typ, _ = client.login(username, password)
+            except UnicodeEncodeError as exc:
+                raise AuthError(
+                    "IMAP 认证失败：密码包含非 ASCII 字符（例如中文或全角符号）。"
+                    "请确认输入的是纯英文/数字的客户端专用密码或授权码。"
+                ) from exc
             if typ != "OK":
-                raise AuthError(f"IMAP login failed for {self.account.email}.")
-            if self.account.imap_send_id or self.account.preset in {"163", "126"}:
+                raise AuthError(self._format_auth_error(f"LOGIN returned {typ}"))
+            if send_id:
                 self._send_imap_id(client)
             yield client
         except AuthError:
             raise
         except imaplib.IMAP4.error as exc:
-            msg = str(exc)
-            if any(k in msg.lower() for k in ("auth", "login", "password", "credential", "unsafe")):
-                raise AuthError(f"IMAP authentication error: {msg}") from exc
+            msg = _decode_imap_error(exc)
+            if any(
+                k in msg.lower()
+                for k in ("auth", "login", "password", "credential", "unsafe", "disabled", "not enabled", "kefu@188.com")
+            ):
+                raise AuthError(self._format_auth_error(msg)) from exc
             raise ProviderError(f"IMAP protocol error: {msg}") from exc
         finally:
             try:
@@ -190,10 +272,16 @@ class ImapProvider(MailProvider):
         typ, data = client.select(mailbox, readonly=True)
         if typ != "OK":
             detail = data[0].decode("utf-8", errors="replace") if data and isinstance(data[0], bytes) else ""
+            if "unsafe" in detail.lower() or "kefu@188.com" in detail.lower():
+                raise AuthError(self._format_auth_error(detail))
             raise NotFoundError(f"Failed to select IMAP folder {folder!r}: {detail or typ}")
 
-    def check_connection(self) -> dict[str, Any]:
-        with self._connect() as client:
+    def check_connection(
+        self,
+        *,
+        credentials_override: tuple[str, str] | None = None,
+    ) -> dict[str, Any]:
+        with self._connect(credentials_override=credentials_override) as client:
             typ, _ = client.noop()
             if typ != "OK":
                 raise ProviderError("IMAP NOOP failed.")

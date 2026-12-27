@@ -1,16 +1,20 @@
-"""Mocked tests for standard IMAP SSL provider (163 ID, UTF-7, read-only, attachments)."""
+"""Mocked tests for standard IMAP SSL provider (163/BUAA ID, diagnostics, read-only, attachments)."""
 
 from __future__ import annotations
 
+import imaplib
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mail_cli.config import ConfigStore
+from mail_cli.errors import AuthError
 from mail_cli.mime_utils import encode_imap_utf7
 from mail_cli.models import AccountConfig
-from mail_cli.providers.imap_provider import ImapProvider
+from mail_cli.providers.imap_provider import ImapProvider, sanitize_imap_secret
 
 
 def _make_sample_email(subject: str, body: str, *, attachment_name: str | None = None) -> bytes:
@@ -34,8 +38,16 @@ def _make_sample_email(subject: str, body: str, *, attachment_name: str | None =
 class FakeImapClient:
     """In-memory mock matching imaplib.IMAP4_SSL interface."""
 
-    def __init__(self, messages: dict[str, tuple[bytes, bytes]]) -> None:
+    def __init__(
+        self,
+        messages: dict[str, tuple[bytes, bytes]],
+        *,
+        login_error: Exception | None = None,
+        select_error_bytes: bytes | None = None,
+    ) -> None:
         self.messages = messages  # uid -> (flags_bytes, raw_email_bytes)
+        self.login_error = login_error
+        self.select_error_bytes = select_error_bytes
         self.logged_in = False
         self.id_commands: list[str] = []
         self.select_calls: list[tuple[str, bool]] = []
@@ -43,6 +55,9 @@ class FakeImapClient:
         self.reject_utf8_search = False
 
     def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+        if self.login_error is not None:
+            raise self.login_error
+        password.encode("ascii")
         assert user == "alice@example.com"
         assert password == "placeholder-auth-code"
         self.logged_in = True
@@ -72,6 +87,8 @@ class FakeImapClient:
 
     def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
         self.select_calls.append((mailbox, readonly))
+        if self.select_error_bytes is not None:
+            return "NO", [self.select_error_bytes]
         return "OK", [str(len(self.messages)).encode("ascii")]
 
     def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
@@ -107,19 +124,27 @@ class FakeImapClient:
         return "BYE", [b"LOGOUT"]
 
 
-def _setup_imap_provider(tmp_path: Path, fake_client: FakeImapClient, *, preset: str = "163") -> ImapProvider:
+def _setup_imap_provider(
+    tmp_path: Path,
+    fake_client: FakeImapClient,
+    *,
+    preset: str = "163",
+    save_creds: bool = True,
+) -> ImapProvider:
     store = ConfigStore(config_dir=tmp_path / "cfg")
+    host = "mail.buaa.edu.cn" if preset == "buaa" else "imap.163.com"
     acc = AccountConfig(
-        name="netease",
+        name=preset,
         provider="imap",
         email="alice@example.com",
         preset=preset,
-        imap_host="imap.163.com",
+        imap_host=host,
         imap_port=993,
-        imap_send_id=(preset == "163"),
+        imap_send_id=(preset in {"163", "126", "buaa"}),
     )
     store.add_account(acc)
-    store.save_credentials("netease", {"username": "alice@example.com", "password": "placeholder-auth-code"})
+    if save_creds:
+        store.save_credentials(preset, {"username": "alice@example.com", "password": "placeholder-auth-code"})
     return ImapProvider(acc, store, imap_factory=lambda *_: fake_client)
 
 
@@ -134,7 +159,7 @@ def test_imap_163_id_readonly_and_folders(tmp_path: Path) -> None:
 
     conn = provider.check_connection()
     assert conn["host"] == "imap.163.com"
-    assert len(fake.id_commands) == 1
+    assert len(fake.id_commands) == 2
     assert '"name" "mail-cli"' in fake.id_commands[0]
     assert all(readonly is True for _, readonly in fake.select_calls)
 
@@ -143,6 +168,53 @@ def test_imap_163_id_readonly_and_folders(tmp_path: Path) -> None:
     assert names == ["INBOX", "已发送"]
     assert folders[0].total_count == 2
     assert folders[0].unread_count == 1
+
+
+def test_imap_check_connection_override_does_not_require_saved_creds(tmp_path: Path) -> None:
+    fake = FakeImapClient({})
+    provider = _setup_imap_provider(tmp_path, fake, preset="buaa", save_creds=False)
+    conn = provider.check_connection(credentials_override=("alice@example.com", "placeholder-auth-code"))
+    assert conn["host"] == "mail.buaa.edu.cn"
+    assert len(fake.id_commands) == 2
+
+
+def test_imap_error_diagnostics_coremail_unsafe_and_non_ascii(tmp_path: Path) -> None:
+    # 1. Coremail LOGIN Login error or password error -> decoded without b'...' + BUAA 2-step guide
+    fake_coremail = FakeImapClient(
+        {},
+        login_error=imaplib.IMAP4.error(b"LOGIN Login error or password error"),
+    )
+    buaa_provider = _setup_imap_provider(tmp_path / "buaa", fake_coremail, preset="buaa")
+    with pytest.raises(AuthError) as exc_info:
+        buaa_provider.check_connection()
+    msg = str(exc_info.value)
+    assert "b'" not in msg
+    assert "LOGIN Login error or password error" in msg
+    assert "北航邮箱客户端专用密码" in msg
+    assert "--open-web" in msg
+
+    # 2. NetEase Unsafe Login on SELECT -> RFC 2971 / risk control diagnosis
+    fake_unsafe = FakeImapClient(
+        {},
+        select_error_bytes=b"SELECT Unsafe Login. Please contact kefu@188.com for help",
+    )
+    netease_provider = _setup_imap_provider(tmp_path / "163", fake_unsafe, preset="163")
+    with pytest.raises(AuthError) as unsafe_exc:
+        netease_provider.check_connection()
+    assert "网易安全策略拦截" in str(unsafe_exc.value)
+
+    # 3. Non-ASCII password -> clean AuthError instead of UnicodeEncodeError
+    fake_ok = FakeImapClient({})
+    provider_ascii = _setup_imap_provider(tmp_path / "ascii", fake_ok, preset="163", save_creds=False)
+    with pytest.raises(AuthError) as ascii_exc:
+        provider_ascii.check_connection(credentials_override=("alice@example.com", "密码中文123"))
+    assert "非 ASCII" in str(ascii_exc.value)
+
+
+def test_sanitize_imap_secret() -> None:
+    assert sanitize_imap_secret("  ab\u200bcd\r\n ") == "abcd"
+    assert sanitize_imap_secret("abcd efgh ijkl mnop", strip_internal_spaces=True) == "abcdefghijklmnop"
+    assert sanitize_imap_secret("keep space inside", strip_internal_spaces=False) == "keep space inside"
 
 
 def test_imap_list_read_peek_and_attachments(tmp_path: Path) -> None:
