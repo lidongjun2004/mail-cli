@@ -1,3 +1,5 @@
+> ⚠️ **Archived / 已迁移**：本仓库已合并入统一 Monorepo [**lidongjun2004/ldj-cli**](https://github.com/lidongjun2004/ldj-cli)（子目录 [`mail-cli/`](https://github.com/lidongjun2004/ldj-cli/tree/main/mail-cli)），后续维护、Bug 修复与新版本均在 `ldj-cli` 中进行。
+
 # mail-cli
 
 统一的只读邮件命令行工具，同时支持 **Microsoft Graph OAuth2**（Outlook.com / Hotmail / Microsoft 365）与 **标准 IMAP SSL**（内置 163、126、Gmail、QQ、北航邮箱预设及自定义服务器）。
